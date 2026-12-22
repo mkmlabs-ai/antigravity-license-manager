@@ -1,0 +1,21 @@
+#!/bin/bash
+# Antigravity launcher with license rotation.
+# Before a session starts, activates the Google AI Pro account with the most quota left
+# (limits re-read from Google; accounts blocked by Google verification and Starter are skipped).
+# AGY_NO_ROTATE=1 agy ...  keeps the currently active account.
+# This is NOT the retired agy-pool PTY wrapper: nothing sits between the terminal and agy-real.
+
+BIN="${HOME}/.local/bin"
+
+case "$1" in
+    agent|agents|changelog|conversations|help|install|login|logout|mcp|mic-serve|models|plugin|plugins|remote-control|server|update|usage|-h|--help|--version)
+        exec "${BIN}/agy-real" "$@"
+        ;;
+esac
+
+if [[ -z "${AGY_NO_ROTATE:-}" && -x "${BIN}/agy-switch" ]]; then
+    # Hard 15 s cap so a dead network never blocks the launch.
+    perl -e 'alarm shift; exec @ARGV' 15 "${BIN}/agy-switch" next-least-used >/dev/null 2>&1 || true
+fi
+
+exec "${BIN}/agy-real" "$@"

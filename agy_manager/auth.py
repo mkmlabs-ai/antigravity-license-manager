@@ -50,6 +50,8 @@ OAUTH_SCOPES = [
 GEMINI_DIR = Path.home() / ".gemini"
 OAUTH_CREDS_FILE = GEMINI_DIR / "oauth_creds.json"
 GOOGLE_ACCOUNTS_FILE = GEMINI_DIR / "google_accounts.json"
+# Plik, z ktorego agy czyta token, gdy nie ma keyringu (Linux bez org.freedesktop.secrets).
+AGY_TOKEN_FILE = GEMINI_DIR / "antigravity-cli" / "antigravity-oauth-token"
 
 
 def iso_now() -> str:
@@ -121,6 +123,33 @@ def set_macos_keychain_token(creds_dict: Dict[str, Any]) -> bool:
         return res.returncode == 0
     except Exception as e:
         print(f"[auth] Error setting keychain token: {e}", file=sys.stderr)
+        return False
+
+
+def set_agy_token_file(creds_dict: Dict[str, Any], email: Optional[str] = None) -> bool:
+    """Write the active token to agy's file store (the only store agy reads on a host without a keyring)."""
+    try:
+        AGY_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload: Dict[str, Any] = {
+            "token": {
+                "access_token": creds_dict.get("access_token", ""),
+                "token_type": creds_dict.get("token_type", "Bearer"),
+                "refresh_token": creds_dict.get("refresh_token", ""),
+                "expiry": creds_dict.get("expiry") or iso_now(),
+                "expires_in": int(creds_dict.get("expires_in") or 3599),
+            },
+            "auth_method": creds_dict.get("auth_method", "consumer"),
+        }
+        if email:
+            payload["id_token_email"] = email
+        tmp = AGY_TOKEN_FILE.with_name(f".antigravity-oauth-token.{os.getpid()}.{time.time_ns()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, AGY_TOKEN_FILE)
+        return True
+    except Exception as e:
+        print(f"[auth] Error writing agy token file: {e}", file=sys.stderr)
         return False
 
 
@@ -214,8 +243,9 @@ def sync_active_gemini_files(creds: Dict[str, Any], email: Optional[str] = None)
         os.chmod(tmp_acc, 0o600)
         os.replace(tmp_acc, GOOGLE_ACCOUNTS_FILE)
 
-    # Sync Keychain
+    # Sync Keychain (macOS) and agy's token file (Linux reads only this; on macOS it stays consistent)
     set_macos_keychain_token(oauth_data)
+    set_agy_token_file(oauth_data, email)
 
 
 def get_oauth_auth_url(port: int = 8086) -> str:

@@ -67,7 +67,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let liveQ = p["live_quota"] as? [String: Any]
                 let isPro = (liveQ?["has_pro_license"] as? Bool) ?? false
 
+                let needsVerify = (liveQ?["needs_verification"] as? Bool) ?? false
                 var tag = isPro ? "[Pro]" : "[Starter]"
+                if needsVerify {
+                    tag = isPro ? "[Pro ⚠ weryfikacja]" : "[Starter ⚠ weryfikacja]"
+                }
+                if (liveQ?["service_disabled"] as? Bool) ?? false {
+                    tag = "[⛔ wyłączone przez Google]"
+                }
                 var title = "\(tag) \(email)"
                 if isAct {
                     title = "✓ \(tag) \(email) (Aktywna)"

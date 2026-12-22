@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 RETRIEVE_QUOTA_SUMMARY_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+GENERATE_CONTENT_URL = "https://cloudcode-pa.googleapis.com/v1internal:generateContent"
 DB_PATH = Path.home() / ".config" / "agy-switcher" / "usage_history.db"
 
 
@@ -89,6 +90,10 @@ def fetch_live_quota_from_google(
     cloudaicompanion_proj = "aicode-consumers"
     tier_name = "Starter / Free Quota"
     has_pro = False
+    # Google potrafi zablokowac konto do czasu weryfikacji ("Verify your account"): tier nadal
+    # pokazuje Pro, ale agy odmawia startu. Takie konto nie moze brac udzialu w rotacji.
+    needs_verification = False
+    validation_url = None
 
     # 1. Fetch current subscription tier from loadCodeAssist
     try:
@@ -108,6 +113,10 @@ def fetch_live_quota_from_google(
             paid_tier_id = paid_tier.get("id", "")
             has_pro = (paid_tier_id == "g1-pro-tier" or "pro" in paid_tier_id.lower())
             tier_name = paid_tier.get("name") or ("Google AI Pro" if has_pro else "Starter / Free Quota")
+            for tier in lca_data.get("ineligibleTiers") or []:
+                if tier.get("reasonCode") == "VALIDATION_REQUIRED":
+                    needs_verification = True
+                    validation_url = tier.get("validationUrl")
     except Exception:
         pass
 
@@ -199,6 +208,8 @@ def fetch_live_quota_from_google(
 
             return {
                 "has_pro_license": has_pro,
+                "needs_verification": needs_verification,
+                "validation_url": validation_url,
                 "tier_name": tier_name,
                 "project": cloudaicompanion_proj,
                 "gemini_5h": {
@@ -260,6 +271,42 @@ def fetch_live_quota_from_google(
             "claude_weekly": {"available": False, "used_pct": 0.0, "remaining_pct": 0.0, "reset_formatted": "brak"},
             "error": str(e),
         }
+
+
+def probe_service_disabled(access_token: str, project: Optional[str] = None) -> Optional[bool]:
+    """Ask Google whether generation is still allowed on this account.
+
+    loadCodeAssist and the quota summary keep answering normally for an account Google has
+    disabled ("This service has been disabled in this account for violation of Terms of Service"),
+    only a generate call reveals it. Returns True when disabled, False when not, None when unknown.
+    """
+    body = {
+        "model": "gemini-2.5-flash-lite",
+        "project": project or "aicode-consumers",
+        "request": {
+            "contents": [{"role": "user", "parts": [{"text": "ok"}]}],
+            "generationConfig": {"maxOutputTokens": 1},
+        },
+    }
+    req = urllib.request.Request(
+        GENERATE_CONTENT_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+            "User-Agent": "Antigravity/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            return False
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            msg = e.read().decode("utf-8", errors="replace").lower()
+            return "disabled" in msg or "terms of service" in msg
+        return False if e.code in (400, 404, 429) else None
+    except Exception:
+        return None
 
 
 def init_usage_db() -> sqlite3.Connection:
@@ -326,6 +373,9 @@ def get_profile_usage_summary(profile: str, live_quota: Optional[Dict[str, Any]]
     if live_quota:
         res["live_quota"] = live_quota
         res["has_pro_license"] = live_quota.get("has_pro_license", False)
+        res["needs_verification"] = bool(live_quota.get("needs_verification"))
+        res["validation_url"] = live_quota.get("validation_url")
+        res["service_disabled"] = bool(live_quota.get("service_disabled"))
         res["tier_name"] = live_quota.get("tier_name", "Google AI Pro")
         res["gemini_5h"] = live_quota.get("gemini_5h", {})
         res["gemini_weekly"] = live_quota.get("gemini_weekly", {})

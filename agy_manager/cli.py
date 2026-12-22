@@ -6,7 +6,7 @@ import argparse
 import sys
 import webbrowser
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from .auth import run_oauth_login_flow
 from .daemon import run_daemon
@@ -52,6 +52,10 @@ def cmd_list(pm: ProfileManager):
         tier = u.get("tier_name", "Google AI Pro" if is_pro else "Starter")
 
         tier_col = f"{PURPLE}✦ {tier}{RST}" if is_pro else f"{YELLOW}{tier}{RST}"
+        if u.get("needs_verification"):
+            tier_col = f"{RED}⚠ {tier} (weryfikacja){RST}"
+        if u.get("service_disabled"):
+            tier_col = f"{RED}⛔ {tier} (wyłączone przez Google){RST}"
 
         c5 = u.get("claude_5h", {})
         cw = u.get("claude_weekly", {})
@@ -76,6 +80,10 @@ def cmd_list(pm: ProfileManager):
 
 def cmd_next_least_used(pm: ProfileManager):
     """Switch to next eligible Google AI Pro license with least usage."""
+    try:
+        pm.refresh_quotas_fast()
+    except Exception:
+        pass
     best = pm.find_next_least_used_profile()
     if not best:
         print(f"{YELLOW}Brak dostępnych profili Pro.{RST}", file=sys.stderr)
@@ -89,6 +97,30 @@ def cmd_next_least_used(pm: ProfileManager):
     cw = u.get("claude_weekly", {}).get("used_pct", 0.0)
     tot = u.get("total_all_time", 0) / 1e6
     print(f"{GREEN}✓ Aktywowano konto z najmniejszym zużyciem:{RST} {BOLD}{email}{RST} (ID: {active}, Claude 5h: {c5}%, 7d: {cw}%, {tot:.1f}M tok)")
+
+
+def cmd_verify(pm: ProfileManager):
+    """List accounts Google has blocked until verification, with the link that unblocks each."""
+    pm.refresh_all(force_probe=True)
+    profiles = pm.list_profiles()
+    disabled = [p for p in profiles if p.get("usage", {}).get("service_disabled")]
+    blocked = [p for p in profiles if p.get("usage", {}).get("needs_verification")]
+    if disabled:
+        print(f"\n{RED}Konta, na których Google wyłączył usługę (naruszenie regulaminu) - poza rotacją:{RST}\n")
+        for p in disabled:
+            print(f" {RED}⛔{RST} {BOLD}{p.get('email')}{RST}")
+        print(f"\n{DIM}Odwołanie: https://antigravity.google.com/appeal (zalogowany na to konto){RST}")
+    if not blocked:
+        if not disabled:
+            print(f"\n{GREEN}✓ Żadne konto nie jest zablokowane przez Google.{RST}\n")
+        else:
+            print()
+        return
+    print(f"\n{YELLOW}Konta zablokowane przez Google do czasu weryfikacji (nie biorą udziału w rotacji):{RST}\n")
+    for p in blocked:
+        print(f" {RED}⚠{RST} {BOLD}{p.get('email')}{RST}")
+        print(f"   {p.get('usage', {}).get('validation_url') or 'brak linku - uruchom agy na tym koncie'}\n")
+    print(f"{DIM}Otwórz link w przeglądarce zalogowanej na to konto, potem: agy-switch refresh{RST}\n")
 
 
 def cmd_switch(pm: ProfileManager, target: str):
@@ -129,7 +161,7 @@ def cmd_interactive_switch(pm: ProfileManager):
 
 def cmd_refresh(pm: ProfileManager):
     print(f"\n{CYAN}Odświeżanie tokenów OAuth i limitów Google dla wszystkich kont...{RST}")
-    results = pm.refresh_all()
+    results = pm.refresh_all(force_probe=True)
     for pid, res in results.items():
         if res.get("success"):
             print(f" {GREEN}✓{RST} Konto [{pid}]: Odświeżono pomyślnie ({res.get('tier')})")
@@ -231,6 +263,8 @@ def main():
         cmd_add(pm)
     elif cmd in ["next-least-used", "next", "least-used", "rotate-least"]:
         cmd_next_least_used(pm)
+    elif cmd in ["verify", "weryfikacja"]:
+        cmd_verify(pm)
     elif cmd in ["best", "optimal"]:
         cmd_best(pm)
     elif cmd in ["auto", "rotate", "auto-rotate"]:
@@ -265,7 +299,7 @@ def main():
         else:
             cmd_interactive_switch(pm)
     elif cmd in ["-h", "--help", "help"]:
-        print("Użycie: agy-switch [list | best | auto | refresh | switch <id> | add | export | import <file> | ui | daemon]")
+        print("Użycie: agy-switch [list | best | next | auto | refresh | verify | switch <id> | add | export | import <file> | ui | daemon]")
     else:
         cmd_switch(pm, cmd)
 

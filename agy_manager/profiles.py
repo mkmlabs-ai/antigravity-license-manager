@@ -22,7 +22,23 @@ from .auth import (
     refresh_token,
     sync_active_gemini_files,
 )
-from .usage import fetch_live_quota_from_google, get_profile_usage_summary
+from .usage import fetch_live_quota_from_google, get_profile_usage_summary, probe_service_disabled
+
+# How often the hourly refresh re-asks Google whether an account is disabled (manual refresh always asks).
+PROBE_INTERVAL_SEC = 6 * 3600
+
+
+def _carry_block_flags(new_quota: Dict[str, Any], old_quota: Optional[Dict[str, Any]]) -> None:
+    """Keep the last known "disabled by Google" verdict when a quota refresh did not re-check it."""
+    if not isinstance(old_quota, dict):
+        return
+    for key in ("service_disabled", "probe_at"):
+        if key in old_quota and key not in new_quota:
+            new_quota[key] = old_quota[key]
+
+
+def _is_blocked_by_google(usage: Dict[str, Any]) -> bool:
+    return bool(usage.get("needs_verification") or usage.get("service_disabled"))
 
 CONFIG_DIR = Path.home() / ".config" / "agy-switcher"
 PROFILES_DIR = CONFIG_DIR / "profiles"
@@ -248,7 +264,7 @@ class ProfileManager:
         with self.lock():
             return self._switch_profile_unlocked(id_or_email)
 
-    def refresh_profile_token(self, id_or_email: str) -> Dict[str, Any]:
+    def refresh_profile_token(self, id_or_email: str, force_probe: bool = False) -> Dict[str, Any]:
         """Refresh token for a specific profile and query live quota."""
         with self.lock():
             target = self.get_profile(id_or_email)
@@ -280,6 +296,13 @@ class ProfileManager:
                 email=target.get("email"),
                 existing_quota=target.get("live_quota")
             )
+            _carry_block_flags(live_quota, target.get("live_quota"))
+            if live_quota.get("has_pro_license") and not live_quota.get("needs_verification"):
+                if force_probe or time.time() - float(live_quota.get("probe_at") or 0) >= PROBE_INTERVAL_SEC:
+                    verdict = probe_service_disabled(refreshed["access_token"], live_quota.get("project"))
+                    if verdict is not None:
+                        live_quota["service_disabled"] = verdict
+                        live_quota["probe_at"] = time.time()
 
             # Update metadata
             metadata = self._load_metadata()
@@ -298,7 +321,7 @@ class ProfileManager:
             refreshed["live_quota"] = live_quota
             return refreshed
 
-    def refresh_all(self) -> Dict[str, Any]:
+    def refresh_all(self, force_probe: bool = False) -> Dict[str, Any]:
         """Refresh all registered profiles and keep all tokens active."""
         results = {}
         with self.lock():
@@ -306,7 +329,7 @@ class ProfileManager:
 
         for pid in list(metadata.keys()):
             try:
-                ref = self.refresh_profile_token(pid)
+                ref = self.refresh_profile_token(pid, force_probe=force_probe)
                 results[pid] = {"success": True, "status": "refreshed", "tier": ref.get("live_quota", {}).get("tier_name")}
             except Exception as e:
                 results[pid] = {"success": False, "error": str(e)}
@@ -476,7 +499,7 @@ class ProfileManager:
         is_pro = u.get("has_pro_license", False)
         
         # Rule: Do not auto-select or auto-rotate Starter accounts (manual switch only)
-        if not is_pro:
+        if not is_pro or _is_blocked_by_google(u):
             return -2000.0
 
         g5 = u.get("gemini_5h", {})
@@ -512,6 +535,83 @@ class ProfileManager:
 
         return score
 
+    def refresh_quotas_fast(self, max_age_sec: float = 90.0, deadline_sec: float = 8.0) -> int:
+        """Re-query Google for tier, limits and block status of every account, in parallel, before a launch pick.
+
+        Accounts refreshed less than max_age_sec ago are skipped. Whatever has not answered
+        within deadline_sec keeps its last known limits. Returns the number of accounts updated.
+        """
+        with self.lock():
+            metadata = self._load_metadata()
+        now = time.time()
+        jobs = []
+        for pid, pdata in metadata.items():
+            ref_dt = parse_iso(pdata.get("last_refreshed"))
+            if ref_dt and now - ref_dt.timestamp() < max_age_sec:
+                continue
+            jobs.append((pid, pdata))
+
+        results: Dict[str, Dict[str, Any]] = {}
+
+        def work(pid: str, pdata: Dict[str, Any]) -> None:
+            try:
+                oauth_file = self.profiles_dir / pid / "oauth_creds.json"
+                with open(oauth_file, "r", encoding="utf-8") as f:
+                    creds = json.load(f)
+                new_creds = None
+                expiry_dt = parse_iso(creds.get("expiry"))
+                if not expiry_dt or expiry_dt.timestamp() <= time.time() + 300:
+                    new_creds = refresh_token(creds["refresh_token"])
+                    creds.update(new_creds)
+                quota = fetch_live_quota_from_google(
+                    creds["access_token"],
+                    email=pdata.get("email"),
+                    existing_quota=pdata.get("live_quota"),
+                )
+                _carry_block_flags(quota, pdata.get("live_quota"))
+                if quota.get("has_pro_license") and not quota.get("needs_verification"):
+                    if time.time() - float(quota.get("probe_at") or 0) >= PROBE_INTERVAL_SEC:
+                        verdict = probe_service_disabled(creds["access_token"], quota.get("project"))
+                        if verdict is not None:
+                            quota["service_disabled"] = verdict
+                            quota["probe_at"] = time.time()
+                results[pid] = {"quota": quota, "creds": creds if new_creds else None}
+            except Exception:
+                pass
+
+        threads = [threading.Thread(target=work, args=j, daemon=True) for j in jobs]
+        for t in threads:
+            t.start()
+        end = time.time() + deadline_sec
+        for t in threads:
+            t.join(max(0.0, end - time.time()))
+
+        done = dict(results)
+        if not done:
+            return 0
+        with self.lock():
+            metadata = self._load_metadata()
+            for pid, res in done.items():
+                if pid not in metadata:
+                    continue
+                quota = res["quota"]
+                if quota.get("source") == "google":
+                    metadata[pid]["last_refreshed"] = iso_now()
+                    metadata[pid]["status"] = "ready" if quota.get("has_pro_license") else "starter"
+                metadata[pid]["live_quota"] = quota
+                creds = res["creds"]
+                if creds:
+                    oauth_file = self.profiles_dir / pid / "oauth_creds.json"
+                    tmp = oauth_file.with_name(f".oauth.{os.getpid()}.{time.time_ns()}.tmp")
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(creds, f, indent=2)
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, oauth_file)
+                    metadata[pid]["expiry"] = creds.get("expiry")
+                    metadata[pid]["expiry_date"] = creds.get("expiry_date")
+            self._save_metadata(metadata)
+        return len(done)
+
     def find_next_least_used_profile(self) -> Optional[Dict[str, Any]]:
         """Identify the next eligible Google AI Pro profile with the least overall usage.
         
@@ -534,7 +634,10 @@ class ProfileManager:
         profiles = self.list_profiles()
         active_id = self.get_active_id()
         
-        pro_profiles = [p for p in profiles if p.get("usage", {}).get("has_pro_license")]
+        pro_profiles = [
+            p for p in profiles
+            if p.get("usage", {}).get("has_pro_license") and not _is_blocked_by_google(p.get("usage", {}))
+        ]
         if not pro_profiles:
             return profiles[0] if profiles else None
 
@@ -583,21 +686,13 @@ class ProfileManager:
         healthy = [c for c in candidates if not c["is_blocked"]]
         pool = healthy if healthy else candidates
 
-        # Sort pool by least usage:
-        # 1. quota_bucket (accounts with similar low quota usage grouped together)
-        # 2. last_used_ts ascending (least recently used first -> fair round-robin among least used)
-        # 3. total_tokens ascending
+        # Most remaining quota first. Accounts within the same ~2% band count as equal and are
+        # taken least-recently-used first, so parallel launches spread instead of piling on one.
         pool.sort(key=lambda x: (
-            int(x["quota_usage"] // 15),
+            int(x["quota_usage"] // 5),
             x["last_used_ts"],
             x["total_tokens"]
         ))
-
-        # If the top candidate is currently active and we have multiple candidates with similarly low usage,
-        # pick the next candidate to rotate
-        if len(pool) > 1 and pool[0]["is_active"]:
-            if pool[1]["quota_usage"] <= pool[0]["quota_usage"] + 20.0:
-                return pool[1]["profile"]
 
         return pool[0]["profile"]
 
@@ -631,12 +726,15 @@ class ProfileManager:
                 rem_c5 = float(c5.get("remaining_pct", 100.0)) if c5.get("available") else 100.0
                 rem_cw = float(cw.get("remaining_pct", 100.0)) if cw.get("available") else 100.0
 
-                if not is_pro:
-                    # Active is Starter, rotate to Pro if any Pro account is ready
+                if not is_pro or _is_blocked_by_google(u):
+                    # Active is Starter or blocked by Google, rotate to Pro if any Pro account is ready
                     best_pro = self.find_next_least_used_profile()
                     if best_pro and best_pro.get("usage", {}).get("has_pro_license") and self.score_profile(best_pro) > 0:
                         needs_switch = True
-                        switch_reason = "Aktywna licencja to Starter — rotacja na konto Google AI Pro"
+                        switch_reason = (
+                            "Aktywne konto jest zablokowane przez Google — rotacja na sprawne konto Pro"
+                            if is_pro else "Aktywna licencja to Starter — rotacja na konto Google AI Pro"
+                        )
                 elif rem_7d <= threshold_pct or rem_cw <= threshold_pct:
                     needs_switch = True
                     switch_reason = f"Wyczerpany limit 7-dniowy ({min(rem_7d, rem_cw):.1f}% zostało)"

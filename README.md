@@ -127,6 +127,29 @@ agy-hub
 
 ---
 
+## 🚦 Launcher (`bin/agy`) - rotation at session start
+
+`bin/agy` is a plain bash launcher (no PTY wrapping). Installed as `~/.local/bin/agy` next to the real binary renamed to `~/.local/bin/agy-real`, it runs `agy-switch next-least-used` before every session:
+
+1. Re-reads tier, limits and block status of all accounts from Google in parallel (about 2 s, hard cap 15 s).
+2. Activates the usable Google AI Pro account with the most quota left. Accounts within the same ~2% band are taken least-recently-used first, so parallel launches spread out.
+3. `exec`s `agy-real` with the original arguments.
+
+Management subcommands (`models`, `mcp`, `login`, `usage`, ...) skip rotation. `AGY_NO_ROTATE=1 agy` keeps the active account.
+
+The active token is written to the macOS Keychain and to `~/.gemini/antigravity-cli/antigravity-oauth-token`. On a host without a keyring (headless Linux) the file is the only store agy reads, so the same launcher works there.
+
+### Accounts Google has blocked
+
+Two states keep an account out of rotation even though its tier still reads Pro:
+
+- **Verification required** (`ineligibleTiers: VALIDATION_REQUIRED` from `loadCodeAssist`) - agy answers "Your current account is not eligible for Antigravity. Verify your account to continue."
+- **Service disabled** (HTTP 403 on generate: "disabled in this account for violation of Terms of Service") - only a generate call reveals it, so it is probed at most every 6 h per account.
+
+`agy-switch verify` lists both, with the verification link per account.
+
+---
+
 ## 🌐 Web Dashboard (`http://127.0.0.1:3099`)
 
 Run `agy-hub` or open `http://127.0.0.1:3099` in your browser.
